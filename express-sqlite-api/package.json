@@ -1,0 +1,13 @@
+{
+  "name": "express-sqlite-api",
+  "version": "1.0.0",
+  "description": "Express.js + SQLite REST API",
+  "main": "app.js",
+  "scripts": {
+    "start": "node app.js",
+    "dev": "node --watch app.js"
+  },
+  "dependencies": {
+    "express": "^5.0.0"
+  }
+}
