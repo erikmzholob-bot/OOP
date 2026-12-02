@@ -1,7 +1,7 @@
 {
-  "name": "express-jwt-api",
+  "name": "express-sqlite-api",
   "version": "1.0.0",
-  "description": "Express.js REST API with JSON storage, bcrypt, JWT and RBAC",
+  "description": "Express.js + SQLite REST API",
   "main": "app.js",
   "scripts": {
     "start": "node app.js",
@@ -11,9 +11,6 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
-    "bcryptjs": "^2.4.3",
-    "dotenv": "^16.4.5",
-    "express": "^5.0.0",
-    "jsonwebtoken": "^9.0.2"
+    "express": "^5.0.0"
   }
 }

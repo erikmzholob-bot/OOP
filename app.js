@@ -1,165 +1,112 @@
-require('dotenv').config({ quiet: true });
 const express = require('express');
-const jwt = require('jsonwebtoken');
-const bcrypt = require('bcryptjs');
-const storage = require('./dto/storage');
+const { DatabaseSync } = require('node:sqlite');
+
+const db = new DatabaseSync('app.db');
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL
+  )
+`);
+
+db.exec('PRAGMA foreign_keys = ON'); // вмикаємо зв'язки між таблицями
+
+db.exec(`
+  CREATE TABLE IF NOT EXISTS orders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    product TEXT NOT NULL,
+    amount REAL NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  )
+`);
 
 const app = express();
-const PORT = process.env.PORT || 3111;
-
-// ========== 1. MIDDLEWARE ==========
-
-// Дозволяє читати JSON з тіла запиту (req.body)
 app.use(express.json());
-
-// Логер: друкує в терміналі кожен запит
-app.use((req, res, next) => {
-  console.log(`[${new Date().toLocaleTimeString()}] ${req.method} ${req.url}`);
-  next(); // передаємо запит далі
-});
-
-// Перевірка JWT-токена
-const authenticateJWT = (req, res, next) => {
-  const authHeader = req.headers.authorization;
-
-  // 1. Чи є заголовок "Authorization: Bearer <токен>"?
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Авторизаційний токен відсутній (Bearer Token required)' });
-  }
-
-  // 2. Чи справжній токен і чи не прострочений?
-  const token = authHeader.split(' ')[1];
-  try {
-    req.user = jwt.verify(token, process.env.JWT_SECRET);
-  } catch {
-    return res.status(403).json({ error: 'Токен недійсний або прострочений' });
-  }
-
-  next(); // усе добре — пускаємо далі
-};
-
-// Перевірка ролі користувача (RBAC)
-const requireRole = (requiredRole) => {
-  return (req, res, next) => {
-    if (!req.user || req.user.role !== requiredRole) {
-      return res.status(403).json({ error: `Доступ заборонено. Необхідна роль: ${requiredRole}` });
-    }
-    next();
-  };
-};
-
-// ========== 2. МАРШРУТИ ==========
 
 app.get('/', (req, res) => {
   res.json({ message: 'Сервер працює!' });
 });
 
-app.get('/users', authenticateJWT, requireRole('admin'), async (req, res) => {
-  const users = await storage.getUsers();
-  const safeUsers = users.map(({ passwordHash, ...u }) => u); // паролі ніколи не показуємо
-  res.json(safeUsers);
+// ---------- users ----------
+
+app.post('/users', (req, res) => {
+  const { name, role } = req.body;
+  if (!name || !role) {
+    return res.status(400).json({ error: "Поля name та role обов'язкові" });
+  }
+  const result = db.prepare('INSERT INTO users (name, role) VALUES (?, ?)').run(name, role);
+  res.status(201).json({ id: Number(result.lastInsertRowid), name, role });
 });
 
-app.get('/users/:id', authenticateJWT, async (req, res) => {
-  const userData = await storage.findUserById(req.params.id);
-  if (!userData) {
+// Створити багатьох: [{ "name": "...", "role": "..." }, ...]
+app.post('/users/batch', (req, res) => {
+  const users = req.body;
+  const placeholders = users.map(() => '(?, ?)').join(', ');
+  const values = users.flatMap(u => [u.name, u.role]);
+  const result = db.prepare(`INSERT INTO users (name, role) VALUES ${placeholders}`).run(...values);
+  res.status(201).json({ createdCount: result.changes });
+});
+
+// Видалити багатьох: { "ids": [1, 2, 3] }
+app.delete('/users/batch', (req, res) => {
+  const { ids } = req.body;
+  const placeholders = ids.map(() => '?').join(', ');
+  const result = db.prepare(`DELETE FROM users WHERE id IN (${placeholders})`).run(...ids);
+  res.json({ deletedCount: result.changes });
+});
+
+app.get('/users', (req, res) => {
+  const users = db.prepare('SELECT * FROM users').all();
+  res.json(users);
+});
+
+app.get('/users/:id', (req, res) => {
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.params.id);
+  if (!user) {
     return res.status(404).json({ error: 'Користувача не знайдено' });
   }
-  res.json(userData);
+  res.json(user);
 });
 
-app.post('/orders', authenticateJWT, async (req, res) => {
-  const { product, amount } = req.body || {};
-
-  if (!product || !amount) {
-    return res.status(400).json({ error: "Поля product та amount є обов'язковими" });
+app.put('/users/:id', (req, res) => {
+  const { name, role } = req.body;
+  const result = db.prepare('UPDATE users SET name = ?, role = ? WHERE id = ?')
+    .run(name, role, req.params.id);
+  if (result.changes === 0) {
+    return res.status(404).json({ error: 'Користувача не знайдено' });
   }
-
-  const orders = await storage.getOrders();
-  const newOrder = {
-    id: storage.nextId(orders),
-    userId: req.user.userId, // беремо з токена, а не з тіла запиту
-    product,
-    amount: Number(amount)
-  };
-
-  orders.push(newOrder);
-  await storage.saveOrders(orders);
-
-  res.status(201).json({ message: 'Замовлення успішно створено', order: newOrder });
+  res.json({ id: Number(req.params.id), name, role });
 });
 
-app.post('/auth/register', async (req, res) => {
-  const { username, password, name, role } = req.body || {};
-
-  // 1. Перевіряємо обов'язкові поля
-  if (!username || !password) {
-    return res.status(400).json({ error: "Username та password є обов'язковими" });
+app.delete('/users/:id', (req, res) => {
+  const result = db.prepare('DELETE FROM users WHERE id = ?').run(req.params.id);
+  if (result.changes === 0) {
+    return res.status(404).json({ error: 'Користувача не знайдено' });
   }
-
-  // 2. Перевіряємо, чи такий username ще не зайнятий
-  const existingUser = await storage.findUserByUsername(username);
-  if (existingUser) {
-    return res.status(400).json({ error: 'Користувач з таким username вже існує' });
-  }
-
-  // 3. Створюємо користувача з ХЕШОВАНИМ паролем
-  const users = await storage.getUsers();
-  const newUser = {
-    id: storage.nextId(users),
-    username,
-    passwordHash: await bcrypt.hash(password, 10),
-    name: name || username,
-    role: role || 'user'
-  };
-
-  // 4. Зберігаємо у файл
-  users.push(newUser);
-  await storage.saveUsers(users);
-
-  // 5. Повертаємо відповідь БЕЗ хешу пароля
-  const { passwordHash, ...safeUser } = newUser;
-  res.status(201).json({ message: 'Користувача успішно зареєстровано', user: safeUser });
+  res.status(204).send();
 });
 
-app.post('/auth/login', async (req, res) => {
-  const { username, password } = req.body || {};
+// ---------- orders ----------
 
-  if (!username || !password) {
-    return res.status(400).json({ error: 'Вкажіть username та password' });
-  }
-
-  // 1. Шукаємо користувача та порівнюємо пароль з хешем
-  const user = await storage.findUserByUsername(username);
-  if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
-    return res.status(401).json({ error: 'Невірний логін або пароль' });
-  }
-
-  // 2. Створюємо JWT-токен
-  const token = jwt.sign(
-    { userId: user.id, username: user.username, role: user.role },
-    process.env.JWT_SECRET,
-    { expiresIn: process.env.JWT_EXPIRES_IN }
-  );
-
-  res.json({ message: 'Авторизація успішна', token });
+app.post('/orders', (req, res) => {
+  const { user_id, product, amount } = req.body;
+  const result = db.prepare('INSERT INTO orders (user_id, product, amount) VALUES (?, ?, ?)')
+    .run(user_id, product, amount);
+  res.status(201).json({ id: Number(result.lastInsertRowid), user_id, product, amount });
 });
 
-// ========== 3. ОБРОБКА ПОМИЛОК ==========
-
-// Маршрут не знайдено → 404
-app.use((req, res) => {
-  res.status(404).json({ error: `Маршрут ${req.method} ${req.url} не знайдено` });
+app.get('/orders', (req, res) => {
+  const orders = db.prepare(`
+    SELECT orders.id, orders.product, orders.amount, users.name AS user_name
+    FROM orders
+    JOIN users ON orders.user_id = users.id
+  `).all();
+  res.json(orders);
 });
 
-// Будь-яка інша помилка → 500 (або 400 для зламаного JSON)
-app.use((err, req, res, next) => {
-  console.error('[ERROR]', err.stack);
-  res.status(err.status || 500).json({ error: 'Помилка під час обробки запиту', details: err.message });
-});
-
-// ========== 4. ЗАПУСК СЕРВЕРА ==========
-
-app.listen(PORT, () => {
-  console.log(`Server is running at http://127.0.0.1:${PORT}`);
+app.listen(3000, () => {
+  console.log('Server is running at http://127.0.0.1:3000');
 });
